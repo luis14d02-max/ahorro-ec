@@ -2734,6 +2734,7 @@
             return `
           <div class="space-y-2">
             <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-500">${product.isLive ? `Comparativa en vivo (${pricedRows.length} ${pricedRows.length === 1 ? 'cadena con precio real' : 'cadenas con precio real'})` : `Referencia sin conexión (${pricedRows.length} cadenas · conecta Supabase para ver precios en vivo)`}</h3>
+            <p class="text-[11px] text-slate-400 -mt-1">Precios web referenciales · pueden variar ligeramente según ciudad o sucursal.</p>
             <div class="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
               ${pricedRows.map(r => {
                 const isBest = r.price !== null && minP !== null && Math.abs(r.price - minP) < 0.001;
@@ -2789,7 +2790,7 @@
                         data-report-err="1"
                         data-rep-canon="${escapeHtml(product.name)}"
                         data-rep-store="${escapeHtml(r.store.name)}"
-                        data-rep-title="${escapeHtml(r.brand || product.name)}"
+                        data-rep-title="${escapeHtml(cleanDisplayTitle(r.brand || product.name))}"
                         data-rep-url="${escapeHtml(directUrl || '')}"
                         title="Reportar producto distinto o sin stock"
                         class="text-[11px] font-bold text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg border border-transparent hover:border-rose-200 hover:bg-rose-50 transition-colors">⚑ Reportar</button>
@@ -3311,6 +3312,16 @@
       });
 
       // Supabase Integration
+      
+      function cleanDisplayTitle(raw) {
+        let t = String(raw || '').trim();
+        // Quitar prefijos de descuento como "15 % ", "20% " que mete Akí en el título
+        t = t.replace(/^\d{1,2}\s*%\s+/i, '');
+        // Quitar duplicados consecutivos de peso/volumen al final (ej. "800 Ml 800 Ml" -> "800 Ml")
+        t = t.replace(/(\b\d+(?:[.,]\d+)?\s*(?:ml|l|lt|g|gr|kg|lb|oz|u|uds|uni)\b)\s+\1\b/gi, '$1');
+        return t.replace(/\s{2,}/g, ' ').trim();
+      }
+
       function normalizeText(str) {
         return String(str || '')
           .toLowerCase()

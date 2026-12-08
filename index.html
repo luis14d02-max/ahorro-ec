@@ -2095,7 +2095,7 @@
             const totalStores = Object.values(p.prices).filter(v => typeof v === 'number' && v > 0).length;
             return totalStores >= 2;
           }).length;
-          if (state.isLiveConnected && countInStore === 0) return '';
+          if (state.liveSyncStatus === 'live' && countInStore === 0) return '';
           return `
             <div class="relative flex flex-col items-center justify-between gap-1.5 p-2 rounded-2xl border transition-all ${isOn ? 'bg-white border-emerald-400 ring-1 ring-emerald-200 shadow-2xs' : 'bg-slate-50/70 border-slate-200 opacity-55 hover:opacity-85'}">
               <button type="button" data-store-toggle="${s.id}" class="w-full flex flex-col items-center gap-1 text-center cursor-pointer" title="${isOn ? 'Desactivar ' + s.name : 'Activar ' + s.name}">
@@ -2785,6 +2785,14 @@
                         ${diff > 0.005 ? `<div class="text-[10px] font-medium text-slate-500">+${formatUSD(diff)} sobre la opción #1</div>` : ''}
                       </div>
                       ${shopUrl ? `<a href="${shopUrl}" target="_blank" rel="noopener noreferrer" class="text-[11px] font-bold text-slate-600 hover:text-emerald-700 bg-slate-100 hover:bg-emerald-50 px-2.5 py-1.5 rounded-lg transition-colors">Ver tienda ↗</a>` : ''}
+                      <button type="button"
+                        data-report-err="1"
+                        data-rep-canon="${escapeHtml(product.name)}"
+                        data-rep-store="${escapeHtml(r.store.name)}"
+                        data-rep-title="${escapeHtml(r.brand || product.name)}"
+                        data-rep-url="${escapeHtml(directUrl || '')}"
+                        title="Reportar producto distinto o sin stock"
+                        class="text-[11px] font-bold text-slate-400 hover:text-rose-600 px-2 py-1 rounded-lg border border-transparent hover:border-rose-200 hover:bg-rose-50 transition-colors">⚑ Reportar</button>
                     </div>
                   </div>
                 `;
@@ -3453,62 +3461,80 @@
       }
 
       // Validador ESTRICTO de identidad exacta: jamás compara marcas, cantidades/packs o materiales distintos
-      function enforceExactProductIdentity(prod) {
-        const slugs = Object.keys(prod.prices || {}).filter(s => typeof prod.prices[s] === 'number' && prod.prices[s] > 0);
-        if (slugs.length < 2) return;
-
-        // Si el registro viene con EAN-13 verificado de BD, es 100% el mismo producto físico
-        if (prod.ean && /^\d{12,13}$/.test(String(prod.ean))) return;
-
-        const canonicalBrand = detectBrandFromText(prod.name, '');
-        const meta = slugs.map(slug => {
-          const title = (prod.storeTitles && prod.storeTitles[slug]) || '';
-          const brand = detectBrandFromText(title, prod.brands && prod.brands[slug]);
-          const pack = extractPackCount(title || prod.name);
-          const form = extractFormTag(title || prod.name);
-          const size = extractSizeSignature(title || prod.name);
-          return { slug, title, brand, pack, form, size, price: prod.prices[slug] };
-        });
-
-        // Agrupar filas que realmente comparten misma marca + mismo pack + misma forma/material + mismo tamaño
-        const clusters = new Map();
-        meta.forEach(m => {
-          const effBrand = m.brand || canonicalBrand || ('_unbranded_' + m.slug);
-          const sig = `${effBrand}|p${m.pack}|${m.form}|${m.size}`;
-          if (!clusters.has(sig)) clusters.set(sig, []);
-          clusters.get(sig).push(m);
-        });
-
-        // Elegir el grupo más grande con coincidencia exacta; si nadie coincide con nadie, conservar solo 1 (evita comparativa falsa)
-        const rankedClusters = Array.from(clusters.values()).sort((a, b) => {
-          if (b.length !== a.length) return b.length - a.length;
-          return a[0].price - b[0].price;
-        });
-
-        const winnerSlugs = new Set((rankedClusters[0] || []).map(x => x.slug));
-        slugs.forEach(slug => {
-          if (!winnerSlugs.has(slug)) {
-            delete prod.prices[slug];
-            if (prod.brands) delete prod.brands[slug];
-            if (prod.storeTitles) delete prod.storeTitles[slug];
-            if (prod.urls) delete prod.urls[slug];
-            if (prod.unitPrices) delete prod.unitPrices[slug];
-            if (prod.imagesBySlug) delete prod.imagesBySlug[slug];
-            if (prod.capturedAtBySlug) delete prod.capturedAtBySlug[slug];
-          }
-        });
-
-        // Re-seleccionar foto solo de las tiendas que sobrevivieron
-        const surviving = Object.keys(prod.prices || {}).sort((a, b) => prod.prices[a] - prod.prices[b]);
-        prod.imageUrl = null;
-        for (const s of surviving) {
-          if (prod.imagesBySlug && prod.imagesBySlug[s]) {
-            prod.imageUrl = prod.imagesBySlug[s];
-            break;
-          }
+      function extractExactWeightVol(title) {
+        const t = normalizeText(title || '').replace(/,/g, '.');
+        const mLiq = t.match(/(\d+(?:\.\d+)?)\s*(ml|cc|l|lt|lts|litro|litros)\b/);
+        if (mLiq) {
+          const v = parseFloat(mLiq[1]);
+          const ml = (mLiq[2] === 'ml' || mLiq[2] === 'cc') ? Math.round(v) : Math.round(v * 1000);
+          return ml + 'ml';
         }
+        const mSol = t.match(/(\d+(?:\.\d+)?)\s*(g|gr|gramos|kg|kilo|kilos|lb|libras)\b/);
+        if (mSol) {
+          const v = parseFloat(mSol[1]);
+          let g = v;
+          if (mSol[2].startsWith('kg') || mSol[2].startsWith('kilo')) g = v * 1000;
+          else if (mSol[2].startsWith('lb') || mSol[2].startsWith('libra')) g = v * 454;
+          return Math.round(g) + 'g';
+        }
+        return '';
       }
 
+      function extractExactSubline(title) {
+        const t = normalizeText(title || '');
+        const tags = [];
+        if (t.includes('sin corteza')) tags.push('sincorteza');
+        else if (t.includes('artesano')) tags.push('artesano');
+        if (t.includes('en agua')) tags.push('agua');
+        else if (t.includes('en aceite')) tags.push('aceite');
+        if (t.includes('morena') || t.includes('rubia')) tags.push('morena');
+        if (t.includes('deslactosada')) tags.push('deslactosada');
+        if (t.includes('linea diaria')) tags.push('lineadiaria');
+        return tags.join('|');
+      }
+
+      function enforceExactProductIdentity(prod) {
+        if (!prod || !prod.prices) return;
+        const slugs = Object.keys(prod.prices).filter(s => typeof prod.prices[s] === 'number' && prod.prices[s] > 0);
+        if (slugs.length < 2) return;
+
+        // Agrupar filas por identidad estricta: marca + pack + forma + gramaje/volumen exacto + sub-línea
+        const groups = {};
+        slugs.forEach(s => {
+          const title = (prod.storeTitles && prod.storeTitles[s]) || prod.name || '';
+          const explicitBrand = (prod.brands && prod.brands[s]) || '';
+          const brand = detectBrandFromText(title, explicitBrand) || ('_u_' + s);
+          const pack = extractPackCount(title);
+          const form = extractFormTag(title);
+          const wv = extractExactWeightVol(title);
+          const sub = extractExactSubline(title);
+          const key = `${brand}::${pack}::${form}::${wv}::${sub}`;
+          if (!groups[key]) groups[key] = [];
+          groups[key].push({ slug: s, price: prod.prices[s], title });
+        });
+
+        const groupList = Object.values(groups);
+        if (groupList.length <= 1) return;
+
+        // Conservar únicamente el grupo mayoritario (con >= 2 tiendas reales idénticas)
+        groupList.sort((a, b) => (b.length - a.length) || (a[0].price - b[0].price));
+        const winner = groupList[0];
+        const keepSlugs = new Set(winner.map(item => item.slug));
+        slugs.forEach(s => {
+          if (!keepSlugs.has(s)) {
+            delete prod.prices[s];
+            if (prod.brands) delete prod.brands[s];
+            if (prod.storeUrls) delete prod.storeUrls[s];
+            if (prod.storeTitles) delete prod.storeTitles[s];
+            if (prod.capturedAt) delete prod.capturedAt[s];
+          }
+        });
+        // Si la foto actual venía de una tienda eliminada (ej. Coral 560g), limpiar para usar foto del grupo ganador
+        if (prod._imgStore && !keepSlugs.has(prod._imgStore)) {
+          prod.imgUrl = null;
+          prod._imgStore = null;
+        }
+      }
       function isPhysicalStateCompatible(canonicalName, storeTitle) {
         const normCan = normalizeText(canonicalName || '');
         const normTitle = normalizeText(storeTitle || '');
@@ -3958,6 +3984,48 @@
         syncFromSupabase(state.supabase.url, state.supabase.anonKey, true);
       }
     })();
-  </script>
+  
+      // v8.5: Reporte de error en 1 clic directo a Supabase (tabla reportes_error)
+      document.addEventListener('click', async (ev) => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('[data-report-err]') : null;
+        if (!btn || btn.disabled) return;
+        const canon = btn.getAttribute('data-rep-canon') || '';
+        const store = btn.getAttribute('data-rep-store') || '';
+        const title = btn.getAttribute('data-rep-title') || '';
+        const prodUrl = btn.getAttribute('data-rep-url') || '';
+        const cleanUrl = (state.supabase && state.supabase.url ? state.supabase.url : DEFAULT_SUPABASE_URL).replace(/\/+$/, '');
+        const cleanKey = (state.supabase && state.supabase.key ? state.supabase.key : DEFAULT_SUPABASE_ANON_KEY);
+
+        btn.disabled = true;
+        btn.textContent = 'Enviando...';
+        try {
+          const headers = {
+            'apikey': cleanKey,
+            'Content-Type': 'application/json',
+            'Prefer': 'return=minimal'
+          };
+          if (cleanKey.startsWith('eyJ')) headers['Authorization'] = `Bearer ${cleanKey}`;
+          const res = await fetch(`${cleanUrl}/rest/v1/reportes_error`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              producto_canonico: canon,
+              supermercado: store,
+              nombre_tienda: title,
+              url_producto: prodUrl || null,
+              motivo: 'Reportado desde web AhorroEC (producto distinto o sin stock)'
+            })
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          btn.textContent = '✓ Reportado';
+          btn.className = 'text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-1 rounded-lg';
+        } catch (err) {
+          btn.disabled = false;
+          btn.textContent = '⚑ Reintentar';
+          alert('No se pudo guardar el reporte. Asegúrate de haber ejecutado el SQL definitivo (tabla reportes_error) en Supabase.');
+        }
+      });
+
+    </script>
 </body>
 </html>
